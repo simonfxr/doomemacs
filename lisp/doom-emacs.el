@@ -375,8 +375,7 @@ Otherwise, `en/disable-command' (in novice.el.gz) is hardcoded to write them to
 ;; `lsp-ui', `company-box', and `posframe') feel much snappier. See
 ;; emacs-lsp/lsp-ui#613.
 (when (boundp 'pgtk-wait-for-event-timeout)
-  (setq pgtk-wait-for-event-timeout 0.001
-        pgtk-use-im-context-on-new-connection nil))
+  (setq pgtk-wait-for-event-timeout 0.001))
 
 
 ;;
@@ -593,11 +592,6 @@ A few places use the backup file name so paths don't get too long."
 
 ;; middle-click paste at point, not at click
 (setq mouse-yank-at-point t)
-
-;; Larger column width for function name in profiler reports
-(after! profiler
-  (setf (caar profiler-report-cpu-line-format) 80
-        (caar profiler-report-memory-line-format) 80))
 
 
 ;;; ** Disable {menu,tool,scroll} bars
