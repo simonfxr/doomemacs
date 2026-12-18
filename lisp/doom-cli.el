@@ -94,18 +94,18 @@ See argument types in `doom-cli-argument-types', and `defcli!' for usage.")
     (path   :read expand-file-name :zshcomp "_files")
     (form   :read read)
     (regexp :test ,(lambda (str) (always (string-match-p str ""))))
-    (int    :test "^[0-9]+$"
+    (int    :test "\\`[0-9]+\\'"
             :read string-to-number
             :error "Not an integer")
-    (num    :test "^[0-9]+\\(\\.[0-9]+\\)?$"
+    (num    :test "\\`[0-9]+\\(\\.[0-9]+\\)?\\'"
             :read string-to-number
             :error "Not a valid number or float")
-    (float  :test "^[0-9]+\\(\\.[0-9]+\\)$"
+    (float  :test "\\`[0-9]+\\(\\.[0-9]+\\)\\'"
             :read string-to-number
             :error "Not a float")
-    (bool   :test "^y\\(?:es\\)?\\|no?\\|on\\|off\\|t\\(?:rue\\)?\\|false\\|[01]\\|$"
+    (bool   :test "\\`\\(?:y\\(?:es\\)?\\|no?\\|on\\|off\\|t\\(?:rue\\)?\\|nil\\|false\\|[01]\\)?\\'"
             :read ,(lambda (x)
-                     (pcase x
+                     (pcase (downcase x)
                        ((or "y" "yes" "t" "true" "1" "on") :yes)
                        ((or "n" "no"  "nil" "false" "0" "off") :no)))
             :error "Not a valid boolean, should be blank or one of: yes, no, y, n, true, false, on, off"
@@ -123,19 +123,19 @@ See argument types in `doom-cli-argument-types', and `defcli!' for usage.")
                             (decoded-time-minute ts)
                             (decoded-time-second ts))))
             :read parse-time-string
-            :error "Not a valid date (try YYYY-MM-DD or a date produced by `date')")
+            :error "Not a valid time (try HH:MM:SS or a time produced by `date')")
     (duration :test ,(lambda (str)
                        (not (cl-loop for d in (split-string-and-unquote str " ")
                                      unless (string-match-p "^[0-9]+[hmsdMY]$" d)
                                      return t)))
               :read ,(doom-rpartial #'split-string-and-unquote " ")
               :error "Not a valid duration (e.g. 5h 20m 40s 2Y 1M)")
-    (size :test "^[0-9]+[kmgt]?b$"
+    (size :test "\\`[0-9]+\\(?:\\.[0-9]+\\)?[kmgt]?b\\'"
           :read ,(lambda (str)
                    (save-match-data
-                     (and (string-match "^\\([0-9]+\\(?:\\.[0-9]+\\)\\)\\([kmgt]?b\\)$" str)
+                     (and (string-match "\\`\\([0-9]+\\(?:\\.[0-9]+\\)?\\)\\([kmgt]?b\\)\\'" str)
                           (* (string-to-number (match-string 1 str))
-                             (or (cdr (assoc (match-string 2 str)
+                             (or (cdr (assoc (downcase (match-string 2 str))
                                              '(("kb" . 1000)
                                                ("mb" . 1000000)
                                                ("gb" . 1000000000)
@@ -185,7 +185,7 @@ Only applies if (exit! :pager) or (exit! :pager?) are called."
 (defvar doom-cli-log-file-format (doom-state-dir "logs/cli.%s.%s.%s")
   "Where to write any output/log file to.
 
-Must have two arguments, one for session id and the other for log type.")
+Must have three arguments: the script prefix, session id, and log type.")
 
 (defvar doom-cli-log-retain 12
   "Number of each log type to retain.")
@@ -216,6 +216,7 @@ Can be `pwsh' if invoked via bin/doom.ps1, or `sh' in unix environments.")
 
 (defvar doom-cli--context nil)
 (defvar doom-cli--group-plist nil)
+(defvar doom-cli--loading nil)
 (defvar doom-cli--table (make-hash-table :test 'equal))
 
 
@@ -345,7 +346,7 @@ has any ;;;###if cookie, its condition must pass."
    doom-cli-load-path '("" ".el") #'doom-cli-executable-p))
 
 (defun doom-cli--load-executable (file prefix)
-  (dlet ((doom-cli--loading t))
+  (let ((doom-cli--loading t))
     (defcli-group! :prefix prefix
       (doom-load file))))
 
@@ -353,6 +354,14 @@ has any ;;;###if cookie, its condition must pass."
   (when-let* ((command (doom-cli--command command))
               (cli (or (gethash command doom-cli--table)
                        (and (not noload?)
+                            ;; Executables are named PREFIX-COMMAND, so only
+                            ;; untyped commands with 2+ segments can be found
+                            ;; this way, and not if it's already been loaded.
+                            (stringp (car command))
+                            (cdr command)
+                            (let ((parent (gethash (seq-take command 2) doom-cli--table)))
+                              (or (null parent)
+                                  (doom-cli-autoload parent)))
                             (when-let* ((file (doom-cli-locate-executable command)))
                               (doom-cli--load-executable file (car command)))
                             (gethash command doom-cli--table)))))
@@ -367,11 +376,13 @@ If NORESOLVE?, don't follow aliases."
   (when-let* ((cli (doom-cli--get command noload?)))
     (if noresolve?
         cli
-      (let (path)
-        (while (setq path (ignore-errors (doom-cli-alias cli)))
-          (setq cli (doom-cli-get path t noload?)))
-        (unless cli
-          (signal 'doom-cli-command-not-found-error (or path command)))
+      (let (path seen)
+        (while (setq path (doom-cli-alias cli))
+          (when (member path seen)
+            (signal 'doom-cli-error (list 'circular-alias path)))
+          (push path seen)
+          (setq cli (or (doom-cli-get path t noload?)
+                        (signal 'doom-cli-command-not-found-error path))))
         cli))))
 
 (defun doom-cli-path (cli &optional noload?)
@@ -381,9 +392,11 @@ If NOLOAD? is non-nil, don't autoload deferred CLIs (see `doom-cli-get')."
   (when cli
     (cons
      cli (let (alias paths)
-           (while (setq alias (ignore-errors (doom-cli-alias cli)))
+           (while (setq alias (and cli (doom-cli-alias cli)))
              (and (setq cli (doom-cli-get alias t noload?))
-                  (push cli paths)))
+                  (if (memq cli paths)
+                      (setq cli nil)  ; circular alias
+                    (push cli paths))))
            (nreverse paths)))))
 
 (defun doom-cli-find (command &optional nopartials?)
@@ -421,7 +434,7 @@ Returned in the order they will execute. Includes pseudo CLIs."
 (cl-defun doom-cli-subcommands (command &optional (depth 9999) &key tree? all? predicate?)
   "Return a list of subcommands, DEPTH levels deep, below COMMAND.
 
-  If DEPTH is non-nil, list *all* subcommands, recursively. Otherwise it expects
+  If DEPTH is nil, list *all* subcommands, recursively. Otherwise it expects
 an integer.
   If TREE?, return commands in a tree structure.
   If ALL?, include hidden commands (like aliases)."
@@ -455,11 +468,12 @@ an integer.
 
 This cannot see autoloaded CLIs. Use `doom-cli-load' or `doom-cli-load-all'
 to reach them."
-  (cl-loop with cli = (doom-cli-get cli)
-           with key = (doom-cli-key cli)
+  (cl-loop with key = (doom-cli-key (doom-cli-get cli))
            for rcli in (hash-table-values doom-cli--table)
-           if (equal key (doom-cli-key rcli))
-           collect cli))
+           for target = (and (doom-cli-alias rcli)
+                             (ignore-errors (doom-cli-get rcli nil t)))
+           if (and target (equal key (doom-cli-key target)))
+           collect rcli))
 
 (defun doom-cli-short-docs (cli)
   "Return the first line of CLI's documentation.
@@ -467,7 +481,7 @@ to reach them."
 Return nil if CLI (a `doom-cli') has no explicit documentation."
   (ignore-errors (cdr (assoc "SUMMARY" (doom-cli-docs cli)))))
 
-(defun doom-cli--bindings (cli context &optional seen)
+(defun doom-cli--bindings (cli context)
   "Return a CLI with a value alist in a cons cell."
   (let* ((optspec (doom-cli-options cli))
          (argspec (doom-cli-arguments cli))
@@ -482,16 +496,14 @@ Return nil if CLI (a `doom-cli') has no explicit documentation."
     ;; Populate options
     (let ((options (doom-cli-context-options context)))
       (dolist (opt optspec)
-        (when-let* ((option (cl-loop for flag in (doom-cli-option-switches opt)
-                                     if (cdr (assoc flag options))
-                                     return (cons flag it))))
-          (unless (member (car option) seen)
-            (setf (alist-get (doom-cli-option-symbol opt) alist)
-                  (cdr option))
-            (push (car option) seen)))))
+        (when-let* ((value (cl-loop for flag in (doom-cli-option-switches opt)
+                                    if (cdr (assoc flag options))
+                                    return it)))
+          (setf (alist-get (doom-cli-option-symbol opt) alist) value))))
     ;; Populate arguments
     (let* ((arglist  (doom-cli-context-arguments context))
-           (rest     (copy-sequence (map-elt arglist (doom-cli-command cli))))
+           (rest     (copy-sequence (alist-get (doom-cli-command cli) arglist
+                                               nil nil #'equal)))
            (args     (copy-sequence (alist-get t arglist)))
            (argc     (length args))
            (required (alist-get '&required argspec))
@@ -621,40 +633,41 @@ Throws `doom-cli-invalid-option-error' for illegal values."
             (cl-destructuring-bind (&key test read error &allow-other-keys)
                 (if (or (symbolp type)
                         (and (stringp type)
-                             (string-match-p "^[A-Z0-9-_]+$" type)))
+                             (let (case-fold-search)
+                               (string-match-p "\\`[A-Z0-9_-]+\\'" type))))
                     (cdr (assq (if (symbolp type) type (intern (downcase type)))
                                doom-cli-option-arg-types))
-                  (list 'str :test #'stringp))
-              (condition-case-unless-debug e
-                  (or (and (or (null test)
-                               (if (stringp test)
-                                   (and (string-match-p test value) t)
-                                 (funcall test value)))
-                           (or (null read)
-                               (setf (nth i values) (funcall read value)))
-                           (throw 'done t))
-                      (push error errors))
-                ((invalid-regexp invalid-read-syntax)
+                  (list :test #'stringp))
+              ;; `debug-on-error' is on, avoid `condition-case-unless-debug'
+              (condition-case e
+                  (if (or (null test)
+                          (if (stringp test)
+                              (string-match-p test value)
+                            (funcall test value)))
+                      (progn
+                        (when read
+                          (setf (nth i values) (funcall read value)))
+                        (throw 'done t))
+                    (when error
+                      (push error errors)))
+                ((invalid-regexp invalid-read-syntax end-of-file)
                  (push (error-message-string e) errors)))))
           (signal 'doom-cli-invalid-option-error
                   (list types option value errors)))))))
 
+(defun doom-cli--option-switch-p (spec)
+  (and (stringp spec)
+       (string-match-p "^-\\(?:-[a-zA-Z0-9]\\|[^-]$\\)" spec)))
+
 (defun doom-cli--read-option-switches (optspec)
-  (delq
-   nil (cl-loop for spec in optspec
-                if (and (stringp spec)
-                        (string-match-p "^-\\(?:-[a-zA-Z0-9]\\|[^-]$\\)" spec))
-                collect spec)))
+  (seq-filter #'doom-cli--option-switch-p optspec))
 
 (defun doom-cli--read-option-args (argspec)
-  (delq
-   nil (cl-loop for spec in argspec
-                if (or (and (stringp spec)
-                            (not (string-match-p "^-\\(?:-[a-zA-Z0-9]\\|[^-]$\\)" spec)))
-                       (keywordp spec)
-                       (symbolp spec)
-                       (listp spec))
-                collect spec)))
+  (cl-loop for spec in argspec
+           if (and spec
+                   (or (stringp spec) (symbolp spec) (listp spec))
+                   (not (doom-cli--option-switch-p spec)))
+           collect spec))
 
 (defun doom-cli--make-option-generic (symbol spec &optional docs)
   (make-doom-cli-option
@@ -671,7 +684,7 @@ Throws `doom-cli-invalid-option-error' for illegal values."
                         (memq :no args))))
       (signal 'doom-cli-definition-error
               (list "Argument type %s cannot accept arguments for: %s"
-                    '&flag (mapconcat #'symbol-name spec ", "))))
+                    '&flag (mapconcat (lambda (s) (format "%s" s)) spec ", "))))
     (make-doom-cli-option
      :symbol symbol
      :docs docs
@@ -760,12 +773,13 @@ executable context."
            (signal 'doom-cli-command-not-found-error
                    (append command (alist-get t (doom-cli-context-arguments context)))))
 
-          ((let ((seen '(t))
-                 runners)
+          ((let (runners)
              (dolist (cli (doom-cli-find command (doom-cli-type cli)))
-               (push (cons (doom-cli-get cli)
-                           (doom-cli--bindings cli context seen))
-                     runners))
+               ;; Pseudo commands may have implicit, do-nothing partials.
+               (when-let* ((rcli (doom-cli-get cli))
+                           ((doom-cli-fn rcli)))
+                 (push (cons rcli (doom-cli--bindings cli context))
+                       runners)))
              (pcase-dolist (`(,cli . ,bindings) (nreverse runners))
                (doom-cli-execute cli bindings))
              context)))))
@@ -814,22 +828,28 @@ executable context."
       (save-match-data
         (cond
          ((equal arg "--")
-          (doom-log "context-parse: found arg separator" arg)
-          (setq arguments (cdr args)
+          (doom-log "context-parse: found arg separator")
+          (setq arguments (nconc (nreverse args) arguments)
                 args nil))
 
          ((and (stringp arg)
-               (string-match "^\\(-\\([^-]\\{2,\\}\\)\\)" arg))
-          (let ((chars (split-string (match-string 2 arg) "" t)))
-            (dolist (ch (nreverse chars))
-              (push (concat "-" ch) args))))
+               (string-match "\\`-[^-]\\{2,\\}" arg))
+          (cond ((= (match-end 0) (length arg))
+                 (dolist (ch (nreverse (split-string (substring arg 1) "" t)))
+                   (push (concat "-" ch) args)))
+                ;; Malformed, e.g. -ab-c
+                (rest? (push arg arguments))
+                ((signal 'doom-cli-unrecognized-option-error (list arg)))))
 
          ((and (stringp arg)
-               (or (string-match "^\\(--\\w[a-z0-9-_]+\\)\\(?:=\\(.*\\)\\)?$" arg)
-                   (string-match "^\\(-[^-]\\)$" arg)))
+               (or (string-match "\\`\\(--\\w[a-z0-9_-]*\\)\\(=\\|\\'\\)" arg)
+                   (string-match "\\`\\(-[^-]\\)\\'" arg)))
           (doom-log "context-parse: found switch %S" arg)
           (catch :skip
             (let* ((fullflag (match-string 1 arg))
+                   ;; Read this now; the lookups below clobber the match data.
+                   (explicit-arg (if (equal (match-string 2 arg) "=")
+                                     (substring arg (match-end 0))))
                    (normflag (if (string-prefix-p "--no-" fullflag)
                                  (concat "--" (substring fullflag 5))
                                fullflag))
@@ -843,21 +863,21 @@ executable context."
                                  (throw :skip t))
                                (signal 'doom-cli-unrecognized-option-error
                                        (list fullflag))))
-                   (explicit-arg (match-string 2 arg))
                    (arity (length (doom-cli-option-arguments option)))
+                   (nargs (if explicit-arg (max 0 (1- arity)) arity))
                    (key (if (doom-cli-option-multiple-p option)
                             (car (doom-cli-option-switches option))
                           normflag)))
               (doom-cli-context-put
                context key
-               (let ((value (seq-take args arity)))
+               (let ((value (seq-take args nargs)))
                  (when explicit-arg
                    (push explicit-arg value))
                  (when (/= (length value) arity)
                    (signal 'doom-cli-wrong-number-of-arguments-error
                            (list (doom-cli--command context)
                                  fullflag value arity arity)))
-                 (setq args  (seq-drop args arity)
+                 (setq args  (seq-drop args nargs)
                        value (apply #'doom-cli-option-validate option value))
                  (cond ((doom-cli-option-flag-p option)
                         (if (string-prefix-p "--no-" fullflag) :no :yes))
@@ -886,8 +906,9 @@ executable context."
                 (push (doom-cli-key pcli) (doom-cli-context-path context))))
             ;; Collect &rest for this command
             (setf (doom-cli-context-command context) key
-                  (map-elt (doom-cli-context-arguments context)
-                           (doom-cli-command rcli))
+                  (alist-get (doom-cli-command rcli)
+                             (doom-cli-context-arguments context)
+                             nil nil #'equal)
                   (copy-sequence args))
             ;; Initialize options associated with this command to a nil value;
             ;; this simplifies existence validation later.
@@ -895,7 +916,8 @@ executable context."
               (dolist (option (doom-cli-options cli))
                 (dolist (switch (doom-cli-option-switches option))
                   (unless (assoc switch (doom-cli-context-options context))
-                    (setf (map-elt (doom-cli-context-options context) switch)
+                    (setf (alist-get switch (doom-cli-context-options context)
+                                     nil nil #'equal)
                           nil)))))
             ;; If this command uses &rest, stop processing commands from this
             ;; point on and pass the rest (of the unprocessed arguments) to it.
@@ -957,10 +979,7 @@ Returns nil if SWITCH isn't a valid option in CONTEXT or none of the associated
     (cl-loop with command = (doom-cli-context-command context)
              for cli in (doom-cli-find command)
              if (seq-find (lambda (opt)
-                            (let ((switches (doom-cli-option-switches opt)))
-                              (or (member switch switches)
-                                  (and (doom-cli-option-flag-p opt)
-                                       (string-prefix-p "--no-" switch)))))
+                            (member switch (doom-cli-option-switches opt)))
                           (doom-cli-options cli))
              return it)))
 
@@ -978,8 +997,7 @@ Returns nil if SWITCH isn't a valid option in CONTEXT or none of the associated
   "Return non-nil if TYPE is an active pipe in the local CONTEXT.
 
 TYPE can be one of `:in' (receiving input on stdin) or `:out' (output is piped
-to another process), or any of `local-in', `local-out', `global-in', or
-`global-out'.
+to another process).
 
 If GLOBAL? is non-nil, if TYPE is `:in' or `:out', the global context (the pipes
 active in the super-session, rather than the local Emacs instance) will be
@@ -1027,6 +1045,7 @@ considered as well."
          (executing-kbd-macro nil)
          (load-read-function #'read)
          (backtrace (doom-backtrace))
+         (initialized? (doom-cli-context-p context))
          (context (or context (make-doom-cli-context)))
          (straight-error
           (and (bound-and-true-p straight-process-buffer)
@@ -1055,9 +1074,8 @@ considered as well."
                       error-file))))
      ((eq type 'error)
       (let* ((generic? (eq (car data) 'error))
-             (doom-cli-log-backtrace-depth doom-cli-log-backtrace-depth)
              (print-escape-newlines t))
-        (if (doom-cli-context-p context)
+        (if initialized?
             (print! (error "There was an unexpected runtime error"))
           (print! (bold (error "There was a fatal initialization error"))))
         (print-group!
@@ -1068,8 +1086,7 @@ considered as well."
           (unless generic?
             (print! "%s %s" (bold "Details:")
                     (let* ((print-level 4)
-                           (print-circle t)
-                           (print-escape-newlines t))
+                           (print-circle t))
                       (prin1-to-string (cdr data)))))
           (when backtrace
             (print! (bold "Backtrace:"))
@@ -1141,7 +1158,7 @@ benchmark be shown."
             gcs-done gc-elapsed)
   (when-let* ((init-time (doom-cli-context-init-time context))
               (cli       (doom-cli-get context))
-              (duration  (float-time (time-subtract (current-time) init-time)))
+              (duration  (float-time (time-since init-time)))
               (hours     (/ (truncate duration) 60 60))
               (minutes   (- (/ (truncate duration) 60) (* hours 60)))
               (seconds   (- duration (* hours 60 60) (* minutes 60))))
@@ -1149,7 +1166,7 @@ benchmark be shown."
                (or (eq (doom-cli-prop cli :benchmark) t)
                    (eq doom-cli-log-benchmark-threshold 'always)
                    (and (eq (doom-cli-prop cli :benchmark :null) :null)
-                        (not (doom-cli-context-pipe-p context 'out t))
+                        (not (doom-cli-context-pipe-p context :out t))
                         (> duration (or doom-cli-log-benchmark-threshold
                                         most-positive-fixnum)))))
       (print! (success "Finished in %s")
@@ -1193,14 +1210,21 @@ read/use it (e.g. like a :help CLI)."
   (let ((oldcommand (doom-cli-context-command context)))
     (if oldcommand
         (doom-log "call: %s -> %s" oldcommand args)
-      (doom-log "call: %s" oldcommand args))
+      (doom-log "call: %s" args))
     (when error
       (setf (doom-cli-context-error context) error))
     (setf (doom-cli-context-command context) nil
           (doom-cli-context-arguments context) nil
           (doom-cli-context-meta-p context) nil)
     (doom-cli-context-execute
-     (doom-cli-context-parse args (or context doom-cli--context)))))
+     (doom-cli-context-parse args context))))
+
+(defun doom-cli--quote-args (args)
+  "Join ARGS (a list of strings) into a string, quoted for `doom-cli-shell'."
+  (let ((args (remq nil args)))
+    (if (eq doom-cli-shell 'pwsh)
+        (combine-and-quote-strings args)
+      (mapconcat #'shell-quote-argument args " "))))
 
 (defun doom-cli--restart (args context)
   "Restart the current CLI session.
@@ -1219,24 +1243,31 @@ Emacs' batch library lacks an implementation of the exec system call."
          (shext (if (eq doom-cli-shell 'pwsh) "ps1" "sh"))
          (context-file (format (doom-path temporary-file-directory "doom.%s.%s.context") pid step))
          (script-file  (format (doom-path temporary-file-directory "doom.%s.%s.%s") pid step shext))
-         (command (if (listp args) (combine-and-quote-strings (remq nil args)) args))
-         (persistent-files
-          (combine-and-quote-strings (delq nil (list script-file context-file))))
+         (command (if (listp args) (doom-cli--quote-args args) args))
+         (persistent-files (list script-file context-file))
          (persisted-env
-          (cl-remove-if-not
-           #'cdr (append
-                  `(("DOOMPROFILE" . ,(if (getenv "DOOMPROFILE") (doom-profile->id doom-profile)))
-                    ("EMACSDIR" . ,doom-emacs-dir)
-                    ("DOOMDIR" . ,doom-user-dir)
-                    ("DEBUG" . ,(if doom-debug-mode (number-to-string doom-log-level)))
-                    ("__DOOMPID" . ,(number-to-string (doom-cli-context-pid context)))
-                    ("__DOOMSTEP" . ,(number-to-string (cl-incf (doom-cli-context-step context))))
-                    ("__DOOMCONTEXT" . ,context-file))
-                  (save-match-data
-                    (cl-loop with initial-env = (get 'process-environment 'initial-value)
-                             for env in (seq-difference process-environment initial-env)
-                             if (string-match "^\\([a-zA-Z0-9_][^=]+\\)=\\(.+\\)$" env)
-                             collect (cons (match-string 1 env) (match-string 2 env))))))))
+          (seq-filter
+           #'cdr `(("DOOMPROFILE" . ,(getenv "DOOMPROFILE"))
+                   ("EMACSDIR" . ,doom-emacs-dir)
+                   ("DOOMDIR" . ,doom-user-dir)
+                   ("DEBUG" . ,(if doom-debug-mode (number-to-string doom-log-level)))
+                   ("__DOOMPID" . ,(number-to-string (doom-cli-context-pid context)))
+                   ("__DOOMSTEP" . ,(number-to-string (cl-incf (doom-cli-context-step context))))
+                   ("__DOOMCONTEXT" . ,context-file)
+                   ,@(save-match-data
+                       (cl-loop with initial-env = (get 'process-environment 'initial-value)
+                                for env in (seq-difference process-environment initial-env)
+                                ;; The value may span multiple lines
+                                if (and (string-match "\\`\\([a-zA-Z0-9_][^=]*\\)=" env)
+                                        (< (match-end 0) (length env)))
+                                collect (cons (match-string 1 env)
+                                              (substring env (match-end 0)))))))))
+    ;; These live at predictable paths in what may be a shared directory, so
+    ;; don't write into something that's already there (if it can't be deleted,
+    ;; it isn't ours, and this should fail).
+    (dolist (file persistent-files)
+      (when (file-attributes file)
+        (delete-file file)))
     (with-file-modes #o600
       (doom-log "restart: writing context to %s" context-file)
       (doom-file-write
@@ -1262,7 +1293,7 @@ Emacs' batch library lacks an implementation of the exec system call."
                      "#!/bin/sh\n"
                    "#!/usr/bin/env sh\n")
                 "trap _doomcleanup EXIT\n"
-                "_doomcleanup() {\n  rm -f " ,persistent-files "\n}\n"
+                "_doomcleanup() {\n  rm -f " ,(doom-cli--quote-args persistent-files) "\n}\n"
                 "_doomrun() {\n  " ,command "\n}\n"
                 ,(cl-loop for (var . val) in persisted-env
                           if (<= (length val) 2048)  ; Prevent "Argument list too long" errors
@@ -1317,9 +1348,13 @@ Emacs' batch library lacks an implementation of the exec system call."
        (setq doom-cli-exit-code command)
        (kill-emacs command))
 
-      ;; Otherwise, run a command verbatim.
+      ;; (exit!), (exit! nil), and (exit! t) simply exit.
+      ((or 'nil 't)
+       (doom-cli--exit 0 context))
+
+      ;; Otherwise, run a command verbatim (but escape its arguments).
       ((pred (stringp))
-       (doom-cli--restart (format "%s %s" command (combine-and-quote-strings args))
+       (doom-cli--restart (format "%s %s" command (doom-cli--quote-args args))
                           context))
 
       ;; Same with buffers.
@@ -1368,11 +1403,15 @@ Arguments don't have to be switches either."
           newargs)
       (when omit
         (while argv
-          (let ((arg (pop argv)))
-            (if-let* ((n (cdr (assoc arg omit))))
+          (let* ((arg (pop argv))
+                 (inline? (and (stringp arg)
+                               (string-match-p "\\`--[^=]+=" arg)))
+                 (flag (if inline? (car (split-string arg "=")) arg)))
+            (if-let* ((n (cdr (assoc flag omit))))
                 (if (= n -1)
                     (setq argv nil)
-                  (dotimes (_ n) (pop argv)))
+                  (dotimes (_ (if inline? (max 0 (1- n)) n))
+                    (pop argv)))
               (push arg newargs)))))
       (doom-cli--exit (cons "$1" (or (nreverse newargs) argv))
                       context))))
@@ -1387,8 +1426,7 @@ ARGS are options passed to less. If DOOMPAGER is set, ARGS are ignored."
            (doom-cli--exit 0 context))
 
           ((null (or pager (executable-find "less")))
-           (user-error "No pager set or available")
-           (doom-cli--exit 1 context))
+           (user-error "No pager set or available"))
 
           ((or (doom-cli-context-pipe-p context :out t)
                (equal pager ""))
@@ -1405,7 +1443,7 @@ ARGS are options passed to less. If DOOMPAGER is set, ARGS are ignored."
               (format "%s <%s; rm -f%s %s"
                       (or pager
                           (format "less %s"
-                                  (combine-and-quote-strings
+                                  (doom-cli--quote-args
                                    (append (if doom-print-backend '("-r")) ; process ANSI codes
                                            (or (delq nil args) '("+g"))))))
                       (shell-quote-argument tmpfile)
@@ -1452,33 +1490,34 @@ ARGS are options passed to less. If DOOMPAGER is set, ARGS are ignored."
                  (cl-remf p :hide)
                  p)))
           (doom-load path))
-        (let* ((key (doom-cli-key cli))
-               (cli (gethash key doom-cli--table)))
-          (when (doom-cli-autoload cli)
+        (let ((newcli (gethash (doom-cli-key cli) doom-cli--table)))
+          (when (or (null newcli) (doom-cli-autoload newcli))
             (signal 'doom-cli-autoload-error (list (doom-cli-command cli) path)))
-          cli))
+          newcli))
       cli))
 
 (defun doom-cli-load-all (context)
   "Immediately load all autoloaded CLIs."
-  (let ((doom-cli--loading t)
-        (prefix (doom-cli-context-prefix context)))
+  (let ((prefix (doom-cli-context-prefix context)))
     (dolist (file (cl-loop for dir in doom-cli-load-path
-                           append (doom-glob dir (format "%s-*" prefix))
-                           append (doom-glob dir (format "%s-*.el" prefix))))
+                           append (doom-glob dir (format "%s-*" prefix))))
       (when (doom-cli-executable-p file)
         (doom-cli--load-executable file prefix))))
   (dolist (key (hash-table-keys doom-cli--table))
     (doom-cli-load (gethash key doom-cli--table))))
 
-(cl-defgeneric doom-cli-handle-error (_context type data))
+(cl-defgeneric doom-cli-handle-error (context type data)
+  ;; No dedicated handler, so report it as an unexpected error.
+  (doom-cli-debugger 'error (cons type data) context))
 
-(cl-defmethod doom-cli-handle-error (_context (_type (eql 'user-error)) data)
+;; NOTE: The eql specializers below are intentionally unquoted. Emacs 27 does
+;;   not evaluate them, and Emacs 28+ treats a bare symbol as a literal.
+(cl-defmethod doom-cli-handle-error (_context (_type (eql user-error)) data)
   (print! (red "Error: %s") (car data))
   (print! "\nAborting...")
   3)
 
-(cl-defmethod doom-cli-handle-error (context (type (eql 'doom-cli-wrong-number-of-arguments-error)) data)
+(cl-defmethod doom-cli-handle-error (context (type (eql doom-cli-wrong-number-of-arguments-error)) data)
   (pcase-let ((`(,command ,flag ,args ,min ,max) data))
     (print! (red "Error: %S expected %s argument%s, but got %d")
             (or flag (doom-cli-command-string
@@ -1495,13 +1534,13 @@ ARGS are options passed to less. If DOOMPAGER is set, ARGS are ignored."
                    context (cons type data))
     5))
 
-(cl-defmethod doom-cli-handle-error (context (type (eql 'doom-cli-unrecognized-option-error)) data)
+(cl-defmethod doom-cli-handle-error (context (type (eql doom-cli-unrecognized-option-error)) data)
   (print! (red "Error: unknown option %s") (car data))
   (doom-cli-call `(:help "--synopsis" "--postamble" ,@(cdr (doom-cli--command context)))
                  context (cons type data))
   5)
 
-(cl-defmethod doom-cli-handle-error (context (type (eql 'doom-cli-invalid-option-error)) data)
+(cl-defmethod doom-cli-handle-error (context (type (eql doom-cli-invalid-option-error)) data)
   (pcase-let ((`(,_types ,option ,value ,errors) data))
     (print! (red "Error: %s received invalid value %S")
             (string-join (doom-cli-option-switches option) "/")
@@ -1512,7 +1551,7 @@ ARGS are options passed to less. If DOOMPAGER is set, ARGS are ignored."
                    context (cons type data))
     5))
 
-(cl-defmethod doom-cli-handle-error (context (type (eql 'doom-cli-command-not-found-error)) data)
+(cl-defmethod doom-cli-handle-error (context (type (eql doom-cli-command-not-found-error)) data)
   (let* ((command data)
          (cli (doom-cli-get command)))
     (cond ((null cli)
@@ -1526,7 +1565,7 @@ ARGS are options passed to less. If DOOMPAGER is set, ARGS are ignored."
                           context (cons type data))))
     4))
 
-(cl-defmethod doom-cli-handle-error (_context (type (eql 'doom-cli-invalid-prefix-error)) data)
+(cl-defmethod doom-cli-handle-error (_context (type (eql doom-cli-invalid-prefix-error)) data)
   (let ((prefix (car data)))
     (print! (red "Error: `run!' called with invalid prefix %S") prefix)
     (if-let* ((suggested (cl-loop for cli being the hash-value of doom-cli--table
@@ -1787,8 +1826,11 @@ ignored.
                   (type     (if (keywordp (car command)) (pop command)))
                   (commands (doom-cli--command-expand command t))
                   (target   (pop commands)))
+             ;; PLIST may contain a property more than once (e.g. once for
+             ;; this command, and again from a parent `defcli-group!').
              (dolist (prop '(:autoload :alias :partial :hide))
-               (cl-remf plist prop))
+               (while (plist-member plist prop)
+                 (cl-remf plist prop)))
              (puthash (delq nil (cons type target))
                       (make-doom-cli
                        :command target
@@ -1815,9 +1857,10 @@ ignored.
                            :plist (append plist '(:hide t)))
                           doom-cli--table))
                (dolist (partial commands)
-                 (let ((cli (gethash partial doom-cli--table)))
+                 (let* ((key (delq nil (cons type partial)))
+                        (cli (gethash key doom-cli--table)))
                    (when (or (null cli) (doom-cli-autoload cli))
-                     (puthash (delq nil (cons type partial))
+                     (puthash key
                               (make-doom-cli
                                :command partial
                                :type type
@@ -1859,7 +1902,7 @@ WHEN specifies what version this command was rendered obsolete."
            (setq target (doom-cli-command-normalize target doom-cli--group-plist))
            (print! (warn "It will eventually be removed; use '%s' instead.")
                    (doom-cli-command-string target))
-           (call! ',target args))))))
+           (call! target args))))))
 
 (defmacro defcli-stub! (commandspec &optional _argspec &rest body)
   "Define a stub CLI, which will throw an error if invoked.
@@ -1876,14 +1919,14 @@ yet. They won't be included in command listings (by help documentation)."
 (defmacro defcli-autoload! (commandspec &optional path &rest plist)
   "Defer loading of PATHS until PREFIX is called."
   `(let* ((doom-cli--group-plist (append (list ,@plist) doom-cli--group-plist))
-          (commandspec (doom-cli-command-normalize ',commandspec))
+          (commandspec (doom-cli-command-normalize ',commandspec doom-cli--group-plist))
           (commands (doom-cli--command-expand commandspec))
           (path (or ,path
                     (when-let* ((cmd  (car commands))
                                 (last (car (last cmd)))
                                 (last (if (listp last) (car last) last)))
                       (format "%s" last))
-                    (error "Failed to deduce autoload path for: %s" spec)))
+                    (error "Failed to deduce autoload path for: %s" commandspec)))
           (cli (doom-cli-get (car commands) nil t)))
      (when (or (null cli)
                (doom-cli-autoload cli))
@@ -1946,16 +1989,13 @@ See `doom-cli--restart' for implementation details."
 (defun call! (&rest command)
   "A convenience wrapper around `doom-cli-call'.
 
-Implicitly resolves COMMAND relative to the running CLI, and uses the active
-context (so you don't have to pass a context)."
+Implicitly resolves COMMAND relative to the running script's prefix, and uses
+the active context (so you don't have to pass a context)."
   (doom-cli-call (doom-cli-command-normalize
                   (flatten-list command)
-                  `(:prefix
-                    ,(doom-cli-context-prefix doom-cli--context)
-                    ,@(doom-cli-context-command doom-cli--context)))
+                  (list :prefix (doom-cli-context-prefix doom-cli--context)))
                  doom-cli--context))
 
-(defvar doom-cli--loading nil)
 (defun run! (prefix &rest args)
   "Parse and execute ARGS.
 
@@ -2032,11 +2072,12 @@ Same as `doom-cli-context-put' with the active CLI context as the first
 argument. Use `get!' or `doom-cli-context-get' to retrieve these values.
 
 \(fn KEY VAL...)"
-  (cl-loop with last-val = nil
-           for (key val) on (cons key (cons val pairs)) by #'cddr
-           do (doom-cli-context-put doom-cli--context key val)
-           and do (setq last-val val)
-           finally return last-val))
+  (let ((pairs (cons key (cons val pairs)))
+        last-val)
+    (while pairs
+      (setq last-val (doom-cli-context-put
+                      doom-cli--context (pop pairs) (pop pairs))))
+    last-val))
 
 
 ;;; ** doom-cli-help
@@ -2342,7 +2383,7 @@ The alist's CAR are lists of formatted switches plus their arguments, e.g.
                             nil (cons (when-let* ((docs (doom-cli-option-docs option)))
                                         (concat docs "."))
                                       (cl-loop for (flags . docs) in docs
-                                               unless (equal (seq-difference flags switches) flags)
+                                               if (seq-intersection flags switches)
                                                collect docs)))
                            '("TODO"))
                        "\n\n"))
@@ -2507,8 +2548,6 @@ OPTIONS:
                                  :docs? t)
                                 doom-print-indent-increment)))
                ("--similar"
-                (unless command
-                  (user-error "No command specified"))
                 (let ((similar (doom-cli-help-similar-commands command 0.4)))
                   (print! "Similar commands:")
                   (if (not similar)
