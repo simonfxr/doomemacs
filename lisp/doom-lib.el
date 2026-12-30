@@ -292,7 +292,7 @@ list is returned as-is."
 ;;; * pcase extensions
 
 (pcase-defmacro doom-struct (type &rest fields)
-  `(and (pred (cl-struct-p))
+  `(and (pred (cl-typep _ ',type))
         ;; TODO: Support `&rest', `&key', and `&optional' in FIELDS
         ,@(mapcar
            (lambda (field)
@@ -341,21 +341,11 @@ at the values with which this function was called."
 
 (defun doom-lookup-key (keys &rest keymaps)
   "Like `lookup-key', but search active keymaps if KEYMAP is omitted."
-  (if keymaps
-      (cl-some (doom-rpartial #'lookup-key keys) keymaps)
-    (cl-loop for keymap
-             in (append (cl-loop for alist in emulation-mode-map-alists
-                                 append (mapcar #'cdr
-                                                (if (symbolp alist)
-                                                    (if (boundp alist) (symbol-value alist))
-                                                  alist)))
-                        (list (current-local-map))
-                        (mapcar #'cdr minor-mode-overriding-map-alist)
-                        (mapcar #'cdr minor-mode-map-alist)
-                        (list (current-global-map)))
-             if (keymapp keymap)
-             if (lookup-key keymap keys)
-             return it)))
+  (cl-loop for keymap in (or keymaps (current-active-maps))
+           for binding = (lookup-key keymap keys)
+           ;; `lookup-key' returns a number if KEYS is too long for KEYMAP.
+           if (and binding (not (numberp binding)))
+           return binding))
 
 (defun doom-load (path &optional noerror)
   "Load PATH and handle any Doom errors that arise from it.
@@ -393,7 +383,7 @@ Can also load Doom's subfeatures, e.g. (doom-require \\='doom-lib \\='files)"
              (file-name-concat doom-core-dir
                                (string-remove-prefix "doom-" (symbol-name feature))
                                (symbol-name filename))
-           (symbol-name feature))
+           (or filename (symbol-name feature)))
          noerror))))
 
 (defvar doom--hook nil)
@@ -429,42 +419,49 @@ are invoked *after* Emacs has initialized (to reduce false positives). Once
 HOOK-VAR is triggered, it is reset to nil.
 
 HOOK-VAR is a quoted hook.
-TRIGGER-HOOK is a list of quoted hooks and/or sharp-quoted functions."
-  (dolist (hook trigger-hooks)
-    (let ((fn (make-symbol (format "chain-%s-to-%s-h" hook-var hook)))
-          running?)
-      (fset
-       fn (lambda (&rest _)
-            ;; Only trigger this after Emacs has initialized.
-            (when (and (not running?)
-                       (not (doom-context-p 'startup))
-                       (or (daemonp)
-                           ;; In some cases, hooks may be lexically unset to
-                           ;; inhibit them during expensive batch operations on
-                           ;; buffers (such as when processing buffers
-                           ;; internally). In that case assume this hook was
-                           ;; invoked non-interactively.
-                           (and (boundp hook)
-                                (symbol-value hook))))
-              ;; The predicate or hooks could change the active buffer, breaking
-              ;; `after-find-file' (doomemacs/core#8884).
-              (save-current-buffer
-                (when (or (null predicate)
-                          (funcall predicate))
-                  (setq running? t)  ; prevent infinite recursion
-                  (doom-run-hooks hook-var)
-                  (set hook-var nil))))))
-      (when (daemonp)
-        ;; In a daemon session we don't need all these lazy loading shenanigans.
-        ;; Just load everything immediately.
-        (add-hook 'server-after-make-frame-hook fn 'append))
-      (if (eq hook 'find-file-hook)
-          ;; Advise `after-find-file' instead of using `find-file-hook' because
-          ;; the latter is triggered too late (after the file has opened and
-          ;; modes are all set up).
-          (advice-add 'after-find-file :before fn '((depth . -101)))
-        (add-hook hook fn -101))
-      fn)))
+TRIGGER-HOOKS is a list of quoted hooks."
+  (let (fns running?)
+    (dolist (hook trigger-hooks)
+      (let ((fn (make-symbol (format "chain-%s-to-%s-h" hook-var hook))))
+        (fset
+         fn (lambda (&rest _)
+              ;; Only trigger this after Emacs has initialized.
+              (when (and (not running?)
+                         (not (doom-context-p 'startup))
+                         (or (daemonp)
+                             ;; In some cases, hooks may be lexically unset to
+                             ;; inhibit them during expensive batch operations
+                             ;; on buffers (such as when processing buffers
+                             ;; internally). In that case assume this hook was
+                             ;; invoked non-interactively.
+                             (and (boundp hook)
+                                  (symbol-value hook))))
+                ;; The predicate or hooks could change the active buffer,
+                ;; breaking `after-find-file' (doomemacs/core#8884).
+                (save-current-buffer
+                  (when (or (null predicate)
+                            (funcall predicate))
+                    (setq running? t)  ; prevent infinite recursion
+                    ;; HOOK-VAR only fires once, so none of its triggers are
+                    ;; needed anymore.
+                    (pcase-dolist (`(,hook . ,fn) fns)
+                      (remove-hook 'server-after-make-frame-hook fn)
+                      (if (eq hook 'find-file-hook)
+                          (advice-remove 'after-find-file fn)
+                        (remove-hook hook fn)))
+                    (doom-run-hooks hook-var)
+                    (set hook-var nil))))))
+        (push (cons hook fn) fns)
+        (when (daemonp)
+          ;; In a daemon session we don't need all these lazy loading
+          ;; shenanigans. Just load everything immediately.
+          (add-hook 'server-after-make-frame-hook fn 'append))
+        (if (eq hook 'find-file-hook)
+            ;; Advise `after-find-file' instead of using `find-file-hook'
+            ;; because the latter is triggered too late (after the file has
+            ;; opened and modes are all set up).
+            (advice-add 'after-find-file :before fn '((depth . -101)))
+          (add-hook hook fn -101))))))
 
 
 ;;; ** Directory helpers
@@ -522,19 +519,13 @@ TRIGGER-HOOK is a list of quoted hooks and/or sharp-quoted functions."
 See `doom-profile-dir' for possible values of PROFILE."
             (cdr var))))
 
-(defun doom-profile-dir (profile &rest segments)
+(defalias 'doom-profile-dir #'doom-profile-data-dir
   "Return a path from SEGMENTS after a PROFILE's root data directory.
 
 PROFILE can either be a profile key (cons cell), a `doom-profile' struct, or `t'
-(meaning the active profile). A `nil' profile will throw `doom-profile-error'."
-  (setq profile (doom--profile profile))
-  (doom--dir (file-name-concat
-              doom-data-dir
-              ;; DEPRECATED: Temporary backwards compatibility cludge.
-              (unless (and doom--noprofile
-                           (equal profile doom--profile-default))
-                (car profile)))
-             segments))
+(meaning the active profile). A `nil' profile will throw `doom-profile-error'.
+
+\(fn PROFILE &rest SEGMENTS)")
 
 (defun doom-profile-init-dir (profile &rest segments)
   "Return a path from SEGMENTS after a PROFILE's init files directory.
@@ -563,29 +554,31 @@ See `doom-profile-dir' for possible values for PROFILE."
 (cl-defgeneric doom-copy (val &optional deep?)
   "Return a (optionally deep) copy of VAL."
   (if (recordp val)  ; `record' specializer not supported until Emacs 30
-      (if deep?
-          (cl-loop with newval = (copy-sequence val)
-                   for idx from 1 to (length (cdr (cl-struct-slot-info (type-of val))))
-                   do (aset newval idx (doom-copy (aref newval idx) t))
-                   finally return newval)
-        (copy-sequence val))
+      (let ((newval (copy-sequence val)))
+        (when deep?
+          (cl-loop for idx from 1 below (length newval)
+                   do (aset newval idx (doom-copy (aref newval idx) t))))
+        newval)
     val))
 
 (cl-defmethod doom-copy ((val sequence) &optional deep?)
   "Return a (optionally deep) copy of sequence VAL."
-  (if (stringp val)
-      (if deep? val (purecopy val))
-    (if deep?
-        (when-let* ((newval (mapcar (doom-rpartial #'doom-copy t) val)))
-          (if (vectorp val)
-              (apply #'vector newval)
-            newval))
-      (copy-sequence val))))
+  (let ((newval (copy-sequence val)))
+    (when (and deep? (vectorp newval))
+      (dotimes (idx (length newval))
+        (aset newval idx (doom-copy (aref newval idx) t))))
+    newval))
 
 (cl-defmethod doom-copy ((val cons) &optional deep?)
   "Return a (optionally deep) copy of cons cell/list VAL."
-  (cons (doom-copy (car val) deep?)
-        (doom-copy (cdr val) deep?)))
+  (let* ((head (list nil))
+         (tail head))
+    ;; Iterate rather than recurse to evade `max-lisp-eval-depth'.
+    (dotimes (_ (safe-length val))
+      (let ((elt (pop val)))
+        (setq tail (setcdr tail (list (if deep? (doom-copy elt t) elt))))))
+    (setcdr tail (if (and deep? val) (doom-copy val t) val))  ; dotted lists
+    (cdr head)))
 
 (cl-defmethod doom-copy ((val hash-table) &optional deep?)
   "Return a (optionally deep) copy of hash table VAL."
@@ -601,7 +594,13 @@ See `doom-profile-dir' for possible values for PROFILE."
 
 (defmacro file! ()
   "Return the file of the file this macro was called."
-  (or (bound-and-true-p byte-compile-current-file)
+  (or (and (bound-and-true-p byte-compile-current-file)
+           ;; The byte-compiler binds `current-load-list' to (nil), which I
+           ;; exploit to ensure `byte-compile-current-file' is only used during
+           ;; byte-compilation.
+           (or (< emacs-major-version 28)
+               (not (stringp (car (last current-load-list)))))
+           byte-compile-current-file)
       load-file-name
       (buffer-file-name (buffer-base-buffer))  ; for `eval'
       ;; REVIEW: Use `macroexp-file-name' once 27 support is dropped.
@@ -669,25 +668,34 @@ The def* forms accepted are:
                          (cl-function (lambda ,@rest))))
                 ,body))
             (`(defadvice ,target ,first . ,rest)
-             (if (keywordp first)
-                 (let ((sym (gensym "fn")))
-                   `(when-let* ((,sym ,(car rest)))
-                      (advice-add ,target ,first ,sym ,@(cdr rest))
-                      (unwind-protect ,body (advice-remove ,target ,sym))))
-               (when (< (length first) 3)
-                 (setq first
-                       (list (nth 0 first)
-                             (nth 1 first)
-                             (gensym "doom-letf-"))))
-               (let ((sym (intern (format "%s@%s" target (nth 2 first)))))
-                 `(progn
-                    (define-advice ,target ,first ,@rest)
-                    (unwind-protect ,body
-                      (advice-remove #',target #',sym)
-                      (fmakunbound ',sym))))))
+             (cond ((keywordp first)
+                    (let ((sym (gensym "fn")))
+                      `(let ((,sym ,(car rest)))
+                         (when ,sym
+                           (advice-add ,target ,first ,sym ,@(cdr rest)))
+                         (unwind-protect ,body
+                           (when ,sym
+                             (advice-remove ,target ,sym))))))
+                   ((nth 2 first)
+                    (let ((sym (intern (format "%s@%s" target (nth 2 first)))))
+                      `(progn
+                         (define-advice ,target ,first ,@rest)
+                         (unwind-protect ,body
+                           (advice-remove #',target #',sym)
+                           (fmakunbound ',sym)))))
+                   ((let ((sym (gensym "fn")))
+                      `(let ((,sym (make-symbol ,(format "%s@letf" target))))
+                         (fset ,sym (lambda ,(nth 1 first) ,@rest))
+                         (advice-add #',target ,(nth 0 first) ,sym
+                                     ,@(if (nth 3 first)
+                                           `('((depth . ,(nth 3 first))))))
+                         (unwind-protect ,body
+                           (advice-remove #',target ,sym)))))))
             (`((function ,fn) ,value)
              `(cl-letf (((symbol-function #',fn) ,value)) ,body))
-            (_ `(let (,binding) ,body))))))
+            ((or (pred symbolp) `(,(pred symbolp) . ,_))
+             `(let (,binding) ,body))
+            (_ `(cl-letf (,binding) ,body))))))
 
 (defmacro quiet!! (&rest forms)
   "Run FORMS without generating any output (for real).
@@ -713,13 +721,11 @@ This silences calls to `message', `load', `write-region' and anything that
 writes to `standard-output'. In interactive sessions this inhibits output to the
 echo-area, but not to *Messages*."
   (declare (indent 0))
-  `(if init-file-debug
-       (progn ,@forms)
-     ,(if noninteractive
-          `(quiet!! ,@forms)
-        `(let ((inhibit-message t)
-               (save-silently t))
-           (prog1 ,@forms (message ""))))))
+  `(if (or init-file-debug noninteractive)
+       (quiet!! ,@forms)
+     (let ((inhibit-message t)
+           (save-silently t))
+       (prog1 (progn ,@forms) (message "")))))
 
 (defmacro versionp! (v1 comp v2 &rest comps)
   "Perform compound version checks.
@@ -746,8 +752,8 @@ Can chain these comparisons by adding more (COMPn Vn) pairs afterwards.
                                      (and (not ,form) ,forms))))
           forms))))
 ;; PERF: Store in symbol plist for ultra-fast lookups at this scale.
-(setplist 'versionp! '(>  version-list-<
-                       >= version-list-<=
+(setplist 'versionp! '(>  version-list-<=
+                       >= version-list-<
                        <  version-list-<
                        <= version-list-<=
                        =  version-list-=
@@ -804,8 +810,13 @@ ARGLIST."
                  (when (and (= pos 1) (aref argv 1) (not (eq data (aref argv 1))))
                    (error "%% and %%1 are mutually exclusive"))
                  (aset argv pos data)))
-              ((and (not (eq (car-safe data) 'fn!))
-                    (or (consp data) (vectorp data)))
+              ((consp data)
+               (unless (eq (car data) 'fn!)
+                 (while (consp data)
+                   (push (pop data) stack))
+                 (when data  ; dotted lists
+                   (push data stack))))
+              ((vectorp data)
                (setq stack (append data stack))))))
     (nconc
      (cl-loop with seen for i downfrom 9 to 1
@@ -864,9 +875,7 @@ The last element of BRANCHES can be a COMMANd with no CONDITION. This acts as
 the fallback if all other conditions fail.
 
 Otherwise, Emacs will fall through the keybind and search the next keymap for a
-keybind (as if this keybind never existed).
-
-See `general-key-dispatch' for what other arguments it accepts in BRANCHES."
+keybind (as if this keybind never existed)."
   (declare (doc-string 1))
   (let ((docstring (if (stringp (car branches)) (pop branches) ""))
         fallback)
@@ -877,7 +886,7 @@ See `general-key-dispatch' for what other arguments it accepts in BRANCHES."
                          unless (keywordp key)
                          collect (list key value))))
       `'(menu-item
-         ,(or docstring "") nil
+         ,docstring nil
          :filter (lambda (&optional _)
                    (let (it)
                      (cond ,@(mapcar (lambda (pred-def)
@@ -950,8 +959,7 @@ TYPE is a symbol representing one of Doom's dotfiles. It must be one of:
   `profile'  = .doomprofile
   `profiles' = .doomprofiles
 
-Throws `doom-core-error' if TYPE is not a valid type. See `doom-config--alist'
-for possible values of TYPE."
+Throws `doom-core-error' if TYPE is not a valid type."
   (or (plist-get '(project  ".doom"
                    module   ".doommodule"
                    modules  ".doommodules"
@@ -1009,7 +1017,9 @@ incompatibilities in the alist format.
                              (if f
                                  (signal 'doom-core-error
                                          `(config missing-version ,path))
-                               (setq v (doom-version))))
+                               ;; No version string, only an alist.
+                               (setq f v
+                                     v (doom-version))))
                            (cons
                             v (doom-config--normalize
                                type v (if (listp f) (eval `(backquote ,f) t)))))
@@ -1023,7 +1033,7 @@ incompatibilities in the alist format.
 
 (defmacro add-load-path! (&rest dirs)
   "Add DIRS to `load-path', relative to the current file.
-The current file is the file from which `add-to-load-path!' is used."
+The current file is the file from which `add-load-path!' is used."
   `(let ((default-directory (dir!))
          file-name-handler-alist)
      (dolist (dir (list ,@dirs))
@@ -1066,9 +1076,15 @@ things you want byte-compiled in them! Like function/macro definitions."
               `(with-eval-after-load ',package ,@body)))
     (let ((p (car package)))
       (cond ((memq p '(:or :any))
-             (macroexp-progn
-              (cl-loop for next in (cdr package)
-                       collect `(after! ,next ,@body))))
+             ;; BODY should only run once
+             (let ((fn (make-symbol "doom--after-any")))
+               ;; Not a `progn', which the byte-compiler would split into
+               ;; multiple top-level forms that can't share an uninterned FN.
+               `(prog1 nil
+                  ;; REVIEW: fmakunbound FN?
+                  (fset ',fn (lambda () (fset ',fn #'ignore) ,@body))
+                  ,@(cl-loop for next in (cdr package)
+                             collect `(after! ,next (,fn))))))
             ((memq p '(:and :all))
              (dolist (next (reverse (cdr package)) (car body))
                (setq body `((after! ,next ,@body)))))
@@ -1095,32 +1111,31 @@ serve as a predicated alternative to `after!'."
        (progn ,@body)
      ,(let ((fn (intern (format "doom--delay-form-%s-h" (sxhash (cons condition body))))))
         `(progn
-           (fset ',fn (lambda (&rest args)
+           (fset ',fn (lambda (&rest _)
                         (when ,(or condition t)
                           (remove-hook 'after-load-functions #',fn)
                           (unintern ',fn nil)
-                          (ignore args)
                           ,@body)))
            (put ',fn 'permanent-local-hook t)
            (add-hook 'after-load-functions #',fn)))))
 
 (defmacro defer-feature! (feature &rest fns)
-  "Pretend FEATURE hasn't been loaded yet, until FEATURE-hook or FNS run.
+  "Pretend FEATURE hasn't been loaded yet, until the function FEATURE or FNS run.
 
 Some packages (like `elisp-mode' and `lisp-mode') are loaded immediately at
 startup, which will prematurely trigger `after!' (and `with-eval-after-load')
 blocks. To get around this we make Emacs believe FEATURE hasn't been loaded yet,
-then wait until FEATURE-hook (or any of FNS, if FNS are provided) is triggered
-to reverse this and trigger `after!' blocks at a more reasonable time."
+then wait until the function FEATURE (or any of FNS, if FNS are provided) is
+called to reverse this and trigger `after!' blocks at a more reasonable time."
   (let ((advice-fn (intern (format "doom--defer-feature-%s-a" feature)))
         (fns (or fns (list feature))))
     `(progn
        (cl-callf2 delq ',feature features)
        (defadvice! ,advice-fn (&rest _)
-         ,(format (concat "Defers `%s' until on of these functions are called:\n\n"
+         ,(format (concat "Defers `%s' until one of these functions are called:\n\n"
                           "%s\n\n"
                           "Created by `defer-feature!'.")
-                  ',feature ',fns)
+                  feature fns)
          :before ',fns
          ;; Some plugins (like yasnippet) will invoke a fn early to parse code,
          ;; which would prematurely trigger this. In those cases, well behaved
@@ -1155,13 +1170,15 @@ advised)."
     `(let ((sym ,hook-or-function))
        (defun ,fn (&rest _)
          ,(format "Transient hook for %S" (doom-unquote hook-or-function))
-         ,@forms
+         ;; Remove the hook first in case FORMS trigger it again or error out.
+         ;; HOOK-OR-FUNCTION is evaluated again (rather than closing over SYM)
+         ;; for callers without `lexical-binding'.
          (let ((sym ,hook-or-function))
            (cond ((functionp sym) (advice-remove sym #',fn))
                  ((symbolp sym)   (remove-hook sym #',fn))))
-         (unintern ',fn nil))
+         ,@forms)
        (cond ((functionp sym)
-              (advice-add ,hook-or-function ,(if append? :after :before) #',fn))
+              (advice-add sym ,(if append? :after :before) #',fn))
              ((symbolp sym)
               (put ',fn 'permanent-local-hook t)
               (add-hook sym #',fn ,append?))))))
@@ -1213,9 +1230,14 @@ This macro accepts, in order:
                     ((prog1 `(lambda (&rest _) ,@(cons next rest))
                        (setq rest nil))))
               func-forms)))
+    ;; Reverse FUNC-FORMS to preserve hook order for prepended hooks.
+    (when (let ((depth (or depth append-p)))
+            (or (eq depth t) (and (numberp depth) (> depth 0))))
+      (setq func-forms (nreverse func-forms)))
     `(progn
        ,@defn-forms
-       (dolist (hook ',(nreverse hook-forms))
+       ;; HOOK-FORMS may be a literal in the caller's code; don't mutate it.
+       (dolist (hook ',(reverse hook-forms))
          (dolist (func (list ,@func-forms))
            ,(if remove-p
                 `(remove-hook hook func ,local-p)
@@ -1336,7 +1358,7 @@ All valid contexts:
     run        -- running a CLI command")
 (put 'doom-context 'valid
      '(compile error startup emacs docs reload sandbox eval module external
-       config doctor init package test cli run))
+       config doctor init package source test cli run))
 (put 'doom-context 'risky-local-variable t)
 
 (defun doom-context-p (contexts)
@@ -1344,16 +1366,13 @@ All valid contexts:
 
 See `doom-context' for possible values for CONTEXT."
   (declare (side-effect-free t))
-  (catch 'result
-    (let (result)
-      (dolist (context (ensure-list contexts) result)
-        (if (memq context doom-context)
-            (push context result)
-          (throw 'result nil))))))
+  (when-let* ((contexts (ensure-list contexts)))
+    (cl-loop for context in contexts
+             always (memq context doom-context))))
 
 (defun doom-context-valid-p (context)
   "Return non-nil if CONTEXT (a symbol) is a valid `doom-context'."
-  (declare (pure t) (side-effect-free error-free))
+  (declare (side-effect-free error-free))
   (memq context (get 'doom-context 'valid)))
 
 (defun doom-context-push (contexts)
@@ -1362,18 +1381,15 @@ See `doom-context' for possible values for CONTEXT."
 Return list of successfully added contexts. Throws a `doom-context-error' if
 CONTEXTS contains invalid contexts."
   (let ((contexts (ensure-list contexts)))
-    (if (cl-loop for context in contexts
-                 unless (doom-context-valid-p context)
-                 return t)
+    (if-let* ((invalid (cl-remove-if #'doom-context-valid-p contexts)))
         (signal 'doom-context-error
-                (list (cl-remove-if #'doom-context-valid-p contexts)
-                      "Unrecognized context(s)"))
+                (list invalid "Unrecognized context(s)"))
       (let (added)
         (dolist (context contexts)
           (unless (memq context doom-context)
             (push context added)))
         (when added
-          (setq doom-context (nconc added doom-context))
+          (setq doom-context (append added doom-context))
           (doom-log 3 ":context: +%s %s" added doom-context)
           added)))))
 
